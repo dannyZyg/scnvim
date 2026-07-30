@@ -39,6 +39,8 @@ local function new_state()
     initialized = false, -- the lsp client completed `initialize`
     stopping = false, -- sclang is being stopped on purpose (no warning)
     notified_missing = false,
+    send_queue = {}, -- framed messages awaiting transmission
+    sending = false, -- a message is currently being drained onto the wire
   }
 end
 
@@ -114,20 +116,74 @@ local function frame(body)
   return string.format('Content-Length: %d\r\n\r\n%s', #body, body)
 end
 
---- Send an already-encoded JSON-RPC message to the quark.
+--- Maximum bytes per outgoing datagram.
+--- A single UDP datagram cannot exceed the OS limit (macOS caps
+--- `net.inet.udp.maxdgram` at 9216 by default), so a large framed message —
+--- e.g. a `didOpen`/`didChange` carrying a whole buffer — must be split across
+--- several datagrams. The receive side (`drain`) already reassembles by
+--- `Content-Length`, so any chunking that preserves byte order is transparent.
+local MAX_DATAGRAM = 8192
+
+--- Drain the send queue one message at a time. A message larger than
+--- `MAX_DATAGRAM` is split across several datagrams whose sends are chained
+--- through their callbacks, so its chunks leave in order. Crucially, the *next*
+--- queued message is not started until the current one has been fully sent —
+--- otherwise chunks from concurrent messages would interleave on the wire and
+--- corrupt the receiver's `Content-Length` reassembly.
 ---@local
-local function udp_send(body)
+local function pump_send_queue()
+  if state.sending then
+    return
+  end
+  local framed = table.remove(state.send_queue, 1)
+  if not framed then
+    return
+  end
+  state.sending = true
+
+  local function send_chunk(offset)
+    if not state.recv or state.recv:is_closing() then
+      state.sending = false
+      return
+    end
+    if offset > #framed then
+      -- this message is done; move on to the next
+      state.sending = false
+      pump_send_queue()
+      return
+    end
+    local chunk = framed:sub(offset, offset + MAX_DATAGRAM - 1)
+    state.recv:send(chunk, '127.0.0.1', state.client_port, function(err)
+      if err then
+        vim.schedule(function()
+          vim.notify('[scnvim] LSP send error: ' .. err, vim.log.levels.WARN)
+        end)
+        state.sending = false
+        pump_send_queue()
+        return
+      end
+      send_chunk(offset + MAX_DATAGRAM)
+    end)
+  end
+
+  send_chunk(1)
+end
+
+--- Queue an already-framed message for transmission to the quark.
+---@local
+local function send_framed(framed)
   if not state.recv then
     return false
   end
-  state.recv:send(frame(body), '127.0.0.1', state.client_port, function(err)
-    if err then
-      vim.schedule(function()
-        vim.notify('[scnvim] LSP send error: ' .. err, vim.log.levels.WARN)
-      end)
-    end
-  end)
+  state.send_queue[#state.send_queue + 1] = framed
+  pump_send_queue()
   return true
+end
+
+--- Send an already-encoded JSON-RPC message to the quark.
+---@local
+local function udp_send(body)
+  return send_framed(frame(body))
 end
 
 --- Build the in-process RPC transport object passed to `vim.lsp.start`.
@@ -247,10 +303,7 @@ function M._dispatch(decoded, dispatchers, callbacks)
     else
       response.error = { code = -32603, message = tostring(result) }
     end
-    local body = vim.json.encode(response)
-    if state.recv then
-      state.recv:send(frame(body), '127.0.0.1', state.client_port, function() end)
-    end
+    udp_send(vim.json.encode(response))
   elseif id ~= nil then
     -- response to a request we sent
     local callback = callbacks[id]

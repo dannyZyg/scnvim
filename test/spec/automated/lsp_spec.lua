@@ -109,6 +109,78 @@ describe('lsp', function()
     mock:close()
   end)
 
+  it('sends a large message across multiple datagrams without EMSGSIZE', function()
+    config.resolve { lsp = { enabled = true } }
+    lsp.make_env()
+    local st = lsp._state()
+
+    -- a mock quark that reassembles by Content-Length and echoes back the byte
+    -- length it received, so we can assert the whole payload arrived intact
+    local mock = uv.new_udp 'inet'
+    mock:bind('127.0.0.1', st.client_port, { reuseaddr = true })
+    local buf = ''
+    mock:recv_start(vim.schedule_wrap(function(err, chunk)
+      assert(not err, err)
+      if not chunk then
+        return
+      end
+      buf = buf .. chunk
+      while true do
+        local he = buf:find('\r\n\r\n', 1, true)
+        if not he then
+          break
+        end
+        local len = tonumber(buf:sub(1, he - 1):match 'Content%-Length: (%d+)')
+        local bs = he + 4
+        if #buf < bs + len - 1 then
+          break
+        end
+        local msg = vim.json.decode(buf:sub(bs, bs + len - 1))
+        buf = buf:sub(bs + len)
+        if msg.method == 'initialize' then
+          local reply = frame(vim.json.encode {
+            id = msg.id,
+            result = { capabilities = {} },
+          })
+          mock:send(reply, '127.0.0.1', st.server_port, function() end)
+        elseif msg.method == 'test/large' then
+          local reply = frame(vim.json.encode {
+            id = msg.id,
+            result = { received = #msg.params.blob },
+          })
+          mock:send(reply, '127.0.0.1', st.server_port, function() end)
+        end
+      end
+    end))
+
+    local bufnr = vim.api.nvim_create_buf(true, false)
+    vim.api.nvim_buf_set_option(bufnr, 'filetype', 'supercollider')
+    vim.api.nvim_set_current_buf(bufnr)
+    lsp.handle_output '***LSP READY***'
+
+    local get_client = vim.lsp.get_client_by_id
+    assert.is_true(vim.wait(4000, function()
+      local c = st.client_id and get_client(st.client_id)
+      return c ~= nil and c.initialized == true
+    end, 20))
+
+    -- a payload well over the macOS 9216-byte per-datagram limit
+    local blob = string.rep('x', 40000)
+    local client = get_client(st.client_id)
+    local got
+    client.rpc.request('test/large', { blob = blob }, function(_, result)
+      got = result
+    end)
+
+    assert.is_true(vim.wait(4000, function()
+      return got ~= nil
+    end, 20))
+    eq(40000, got.received)
+
+    mock:recv_stop()
+    mock:close()
+  end)
+
   it('warns and tears down if the initialize handshake times out', function()
     config.resolve { lsp = { enabled = true } }
     lsp.HANDSHAKE_TIMEOUT_MS = 150
