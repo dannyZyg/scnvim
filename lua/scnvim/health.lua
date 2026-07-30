@@ -78,6 +78,25 @@ local function check_documentation()
   end
 end
 
+local function check_lsp()
+  if not (config.lsp and config.lsp.enabled) then
+    health.info 'LSP bridge disabled (set `lsp.enabled = true` to enable live-environment completions)'
+    return
+  end
+  if not sclang.is_running() then
+    health.info 'LSP bridge enabled — start sclang to verify the LanguageServer quark'
+    return
+  end
+  local get_clients = vim.lsp.get_clients or vim.lsp.get_active_clients
+  local clients = get_clients { name = 'scnvim-supercollider' }
+  if #clients > 0 then
+    health.ok 'LSP bridge active (LanguageServer quark reached the ready marker)'
+  else
+    health.warn 'LSP bridge enabled but not active — LanguageServer quark may be missing'
+    health.info 'install it with `Quarks.install("LanguageServer")`'
+  end
+end
+
 local function check_sclang()
   local ok, ret = pcall(sclang.find_sclang_executable)
   if ok then
@@ -115,6 +134,7 @@ function M.check()
   check_nvim_version()
   check_sclang()
   check_classes_installed()
+  check_lsp()
   check_keymaps()
   health.start 'scnvim documentation'
   check_documentation()

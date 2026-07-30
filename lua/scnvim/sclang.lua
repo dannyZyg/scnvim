@@ -6,6 +6,7 @@ local udp = require 'scnvim.udp'
 local path = require 'scnvim.path'
 local config = require 'scnvim.config'
 local action = require 'scnvim.action'
+local lsp = require 'scnvim.lsp'
 
 local uv = vim.loop
 local M = {}
@@ -32,7 +33,9 @@ local on_stdout = function()
           table.remove(lines)
         end
         for _, line in pairs(lines) do
-          M.on_output(line)
+          if not lsp.handle_output(line) then
+            M.on_output(line)
+          end
         end
         stack = { '' }
       end
@@ -107,6 +110,7 @@ local function on_exit(code, signal)
   safe_close(M.stdout)
   safe_close(M.stderr)
   safe_close(M.proc)
+  lsp.on_sclang_exit()
   M.on_exit(code, signal)
   M.proc = nil
 end
@@ -123,6 +127,9 @@ local function start_process()
     M.stderr,
   }
   options.cwd = vim.fn.expand '%:p:h'
+  if lsp.enabled() then
+    options.env = lsp.make_env()
+  end
   for _, arg in ipairs(config.sclang.args) do
     if arg:match '-i' then
       error '[scnvim] invalid sclang argument "-i"'
@@ -131,7 +138,12 @@ local function start_process()
       error '[scnvim] invalid sclang argument "-d"'
     end
   end
-  options.args = { '-i', 'scnvim', '-d', options.cwd, unpack(config.sclang.args) }
+  -- In LSP mode sclang must run as the "vscode" IDE so the LanguageServer
+  -- quark's `scide_vscode` classes (Document, LSPDocument) compile. scnvim's
+  -- own editor-agnostic classes live in the non-gated `SCNvim` extension and
+  -- compile under either IDE name. See scnvim.install.
+  local ide_name = lsp.enabled() and 'vscode' or 'scnvim'
+  options.args = { '-i', ide_name, '-d', options.cwd, unpack(config.sclang.args) }
   options.hide = true
   return uv.spawn(sclang, options, vim.schedule_wrap(on_exit))
 end
@@ -212,11 +224,16 @@ function M.start()
 
   M.proc = start_process()
   assert(M.proc, 'Could not start sclang process')
+  lsp.on_spawn()
 
   local port = udp.start_server()
   assert(port > 0, 'Could not start UDP server')
   M.send(string.format('SCNvim.port = %d', port), true)
   M.set_current_path()
+  if lsp.enabled() then
+    -- running as -i vscode, so restore thisProcess.nowExecutingPath ourselves
+    M.send('SCNvim.trackNowExecutingPath', true)
+  end
 
   local onread = on_stdout()
   M.stdout:read_start(vim.schedule_wrap(onread))
@@ -228,6 +245,7 @@ function M.stop(_, callback)
   if not M.is_running() then
     return
   end
+  lsp.mark_stopping()
   udp.stop_server()
   M.send('0.exit', true)
   local timer = uv.new_timer()
@@ -264,6 +282,10 @@ function M.recompile()
   M.send(cmd_char.recompile, true)
   M.send(string.format('SCNvim.port = %d', udp.port), true)
   M.set_current_path()
+  if lsp.enabled() then
+    -- interpreter (and its preProcessor) is reset by recompile; re-apply
+    M.send('SCNvim.trackNowExecutingPath', true)
+  end
 end
 
 return M

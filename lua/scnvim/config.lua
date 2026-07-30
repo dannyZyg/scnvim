@@ -177,6 +177,17 @@ local default = {
   },
 
   --- table
+  ---@table default.lsp
+  ---@field enabled (default: false) Boot the LanguageServer.quark inside
+  --- scnvim's sclang process and relay neovim's LSP client to it. This enables
+  --- live-environment completions (e.g. `~vars` defined at runtime), since
+  --- completion and evaluation then share a single interpreter. Requires the
+  --- `LanguageServer` quark to be installed (`Quarks.install("LanguageServer")`).
+  lsp = {
+    enabled = false,
+  },
+
+  --- table
   ---@table extensions
   extensions = {},
 }

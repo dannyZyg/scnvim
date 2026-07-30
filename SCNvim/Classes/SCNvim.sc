@@ -20,6 +20,21 @@ SCNvim {
         SCNvim.sendJSON((action: "luaeval", args: luacode))
     }
 
+    // In LSP mode sclang runs as the "vscode" IDE so the LanguageServer quark's
+    // classes compile. That means our own Document class is excluded and the
+    // quark's Document.current is nil, so Kernel:interpretPrintCmdLine can no
+    // longer set thisProcess.nowExecutingPath. Restore it via the interpreter's
+    // preProcessor hook, which runs just before evaluation. Chains any existing
+    // preProcessor so we don't clobber one set elsewhere.
+    *trackNowExecutingPath {
+        var previous = thisProcess.interpreter.preProcessor;
+        thisProcess.interpreter.preProcessor = { |code, interpreter|
+            thisProcess.nowExecutingPath = currentPath;
+            previous !? { code = previous.value(code, interpreter) };
+            code;
+        };
+    }
+
     *eval {|expr, callback_id|
         var result = expr.interpret;
         result = (action: "eval", args: (result: result, id: callback_id));
