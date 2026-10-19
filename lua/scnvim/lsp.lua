@@ -275,6 +275,7 @@ local function make_transport(dispatchers)
       return
     end
     closing = true
+    -- frees the shared handle so the next transport can recv_start on it
     if state.recv and not state.recv:is_closing() then
       state.recv:recv_stop()
     end
@@ -284,6 +285,34 @@ local function make_transport(dispatchers)
   end
 
   return transport
+end
+
+--- Stop the neovim LSP client and forget everything tied to it, keeping the
+--- UDP handle and ports so a new client can reconnect after a recompile.
+--- Stopping is synchronous (the transport's `terminate` runs immediately), so
+--- the old client is already `is_stopped()` and `vim.lsp.start` won't reuse it.
+---@local
+local function reset_client()
+  if state.autocmd then
+    pcall(vim.api.nvim_del_autocmd, state.autocmd)
+  end
+  if state.client_id then
+    local client = vim.lsp.get_client_by_id(state.client_id)
+    if client then
+      pcall(function()
+        client:stop(true)
+      end)
+    end
+  end
+  close_timer(state.handshake_timer)
+  state.handshake_timer = nil
+  state.autocmd = nil
+  state.client_id = nil
+  state.initialized = false
+  state.notified_missing = false
+  -- `sending` is left alone: a chunked message already in flight must finish
+  -- before the next one starts, or their datagrams would interleave
+  state.send_queue = {}
 end
 
 --- Route a decoded JSON-RPC message to the right neovim dispatcher.
@@ -392,13 +421,19 @@ end
 ---@param line A complete line of sclang output.
 ---@return True if the line was consumed.
 function M.handle_output(line)
-  if not M.enabled() or state.ready then
+  if not M.enabled() then
     return false
   end
   if line:find(READY_MARKER, 1, true) then
+    local recompiled = state.ready
+    if recompiled then
+      reset_client()
+    end
     state.ready = true
     close_timer(state.timer)
     state.timer = nil
+    -- no delay needed on a recompile: reset_client() stops the old client
+    -- synchronously, so vim.lsp.start's is_stopped() check won't reuse it
     vim.schedule(start_client)
     return true
   end
@@ -454,29 +489,10 @@ end
 
 --- Tear everything down. Safe to call when nothing was started.
 function M.stop()
-  if state.autocmd then
-    pcall(vim.api.nvim_del_autocmd, state.autocmd)
-  end
-  if state.client_id then
-    local get_client = vim.lsp.get_client_by_id
-    local client = get_client and get_client(state.client_id)
-    if client and client.stop then
-      pcall(function()
-        client:stop(true)
-      end)
-    else
-      pcall(vim.lsp.stop_client, state.client_id, true)
-    end
-  end
+  reset_client()
   close_timer(state.timer)
-  close_timer(state.handshake_timer)
-  if state.recv then
-    pcall(function()
-      state.recv:recv_stop()
-    end)
-    if not state.recv:is_closing() then
-      state.recv:close()
-    end
+  if state.recv and not state.recv:is_closing() then
+    state.recv:close()
   end
   state = new_state()
 end

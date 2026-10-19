@@ -181,6 +181,115 @@ describe('lsp', function()
     mock:close()
   end)
 
+  it('reconnects with a fresh client after a class library recompile', function()
+    config.resolve { lsp = { enabled = true } }
+    lsp.HANDSHAKE_TIMEOUT_MS = 5000
+    lsp.make_env()
+    local st = lsp._state()
+
+    -- a mock quark that, like the real one, forgets everything on recompile:
+    -- until it sees a fresh `initialize` it has no providers and answers nothing
+    local quark_initialized = false
+    local initialize_count = 0
+    local mock = uv.new_udp 'inet'
+    mock:bind('127.0.0.1', st.client_port, { reuseaddr = true })
+    local buf = ''
+    mock:recv_start(vim.schedule_wrap(function(err, chunk)
+      assert(not err, err)
+      if not chunk then
+        return
+      end
+      buf = buf .. chunk
+      while true do
+        local he = buf:find('\r\n\r\n', 1, true)
+        if not he then
+          break
+        end
+        local len = tonumber(buf:sub(1, he - 1):match 'Content%-Length: (%d+)')
+        local bs = he + 4
+        if #buf < bs + len - 1 then
+          break
+        end
+        local msg = vim.json.decode(buf:sub(bs, bs + len - 1))
+        buf = buf:sub(bs + len)
+        local result
+        if msg.method == 'initialize' then
+          quark_initialized = true
+          initialize_count = initialize_count + 1
+          result = { capabilities = {} }
+        elseif msg.method == 'test/ping' and quark_initialized then
+          result = { pong = true }
+        end
+        if result and msg.id then
+          local reply = frame(vim.json.encode { id = msg.id, result = result })
+          mock:send(reply, '127.0.0.1', st.server_port, function() end)
+        end
+      end
+    end))
+
+    local messages = {}
+    local orig_notify = vim.notify
+    vim.notify = function(msg)
+      messages[#messages + 1] = msg
+    end
+
+    local bufnr = vim.api.nvim_create_buf(true, false)
+    vim.api.nvim_buf_set_option(bufnr, 'filetype', 'supercollider')
+    vim.api.nvim_set_current_buf(bufnr)
+
+    local get_client = vim.lsp.get_client_by_id
+    local get_clients = vim.lsp.get_clients or vim.lsp.get_active_clients
+    local function wait_initialized()
+      return vim.wait(4000, function()
+        local c = st.client_id and get_client(st.client_id)
+        return c ~= nil and c.initialized == true
+      end, 20)
+    end
+    local function ping(client)
+      local got
+      client.rpc.request('test/ping', {}, function(_, result)
+        got = result
+      end)
+      vim.wait(1000, function()
+        return got ~= nil
+      end, 20)
+      return got
+    end
+    local function filetype_autocmds()
+      return #vim.api.nvim_get_autocmds { event = 'FileType', pattern = 'supercollider' }
+    end
+
+    assert.is_true(lsp.handle_output '***LSP READY***')
+    assert.is_true(wait_initialized())
+    local old_client = get_client(st.client_id)
+    local autocmds_before = filetype_autocmds()
+    eq({ pong = true }, ping(old_client))
+
+    -- recompile: the quark loses its state, then posts the marker again
+    quark_initialized = false
+    assert.is_true(lsp.handle_output '***LSP READY***')
+    assert.is_true(old_client:is_stopped())
+    assert.is_true(wait_initialized())
+
+    local new_client = get_client(st.client_id)
+    assert.are_not.equal(old_client.id, new_client.id)
+    eq(2, initialize_count)
+    eq(1, #vim.tbl_filter(function(c)
+      return not c:is_stopped()
+    end, get_clients { name = 'scnvim-supercollider' }))
+    assert.is_true(vim.lsp.buf_is_attached(bufnr, new_client.id))
+    -- replies are routed to the new transport
+    eq({ pong = true }, ping(new_client))
+    -- the FileType autocmd was replaced, not duplicated
+    eq(autocmds_before, filetype_autocmds())
+
+    vim.notify = orig_notify
+    eq({}, messages)
+
+    mock:recv_stop()
+    mock:close()
+  end)
+
   it('warns and tears down if the initialize handshake times out', function()
     config.resolve { lsp = { enabled = true } }
     lsp.HANDSHAKE_TIMEOUT_MS = 150
